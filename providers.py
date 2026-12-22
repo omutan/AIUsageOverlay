@@ -432,10 +432,15 @@ def _claude_live_usage():
         return None
     # 会話のフォルダの決まり（CLAUDE.md など）を読ませないよう、空のフォルダで動かす。
     cwd = os.path.join(os.environ.get('TEMP', HOME), 'AIUsageOverlay_claude')
+    # 利用者の設定（~/.claude/settings.json）は読ませない（--setting-sources project,local。空のフォルダなので何も読まない）。
+    # 読ませると、そこに書いたフック（進捗フック）の SessionStart・SessionEnd が5分ごとに走る。終わりのフックは
+    # 下の「3秒待って taskkill」で途中で止められ、フックのロックが握られたまま残った（2026-12-21 に分かった。
+    # 1日に約290回。残ったロックのせいで、ほかのチャットのフックが時間切れになることがあった）。
     try:
         os.makedirs(cwd, exist_ok=True)
         proc = subprocess.Popen([exe, '-p', '--input-format', 'stream-json',
-                                 '--output-format', 'stream-json', '--verbose'],
+                                 '--output-format', 'stream-json', '--verbose',
+                                 '--setting-sources', 'project,local'],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, cwd=cwd,
                                 creationflags=CREATE_NO_WINDOW)
