@@ -71,14 +71,17 @@ class FakePoller(FakeOverlay):
         self.reads.append(force)
 
 
-real = (P._claude_is_running, P.launch_claude_desktop, P.claude_ask_again)
+real = (P._claude_is_running, P.launch_claude_desktop, P.claude_ask_again, P._claude_is_running_now)
 launched = []
 asked = []
+NEW = {'claude': {'ok': True, 't': 2000}}     # 起こす前（t=1000）より新しい数字
+OLD = {'claude': {'ok': True, 't': 1000}}     # 起こす前と同じ数字
 
 
-def set_env(running, can_launch=True):
+def set_env(running, can_launch=True, cached=None):
     del launched[:]
-    P._claude_is_running = lambda: running
+    P._claude_is_running = lambda: running if cached is None else cached
+    P._claude_is_running_now = lambda: running
     P.launch_claude_desktop = lambda: (launched.append(1) or can_launch)
 
 
@@ -133,7 +136,8 @@ try:
     o._poll_check(3)
     check('2a 待っている途中（まだ更新待ち）：続けて待つ', o.refresh_btn.texts == [] and len(o.root.later) == 1, str(o.refresh_btn.texts))
     o = FakeOverlay(stale=False)
-    o._poll_check(3)
+    o._poll_t0 = 1000
+    o._poll_check(3, NEW)
     check('2b 待っている途中で新しくなった：「✓ 更新済み」', o.refresh_btn.texts == ['✓ 更新済み'], str(o.refresh_btn.texts))
     o = FakeOverlay(stale=True)
     o._poll_check(29)
@@ -143,6 +147,30 @@ try:
     o = FakeOverlay(stale=True)
     o._poll_check(29)
     check('2d 待ち切れた・Claude は開いていない：今までどおり「Claudeを開いて」', o.refresh_btn.texts == ['Claudeを開いて'], str(o.refresh_btn.texts))
+
+    # Claude が起きると印は外れるが、数字は前のまま（2027-01-02 再確認の指摘）
+    set_env(running=True)
+    o = FakeOverlay(stale=False)
+    o._poll_t0 = 1000
+    o._poll_check(3, OLD)
+    check('2h 印は外れたが数字は前のまま：「✓ 更新済み」と言わず、続けて待つ', o.refresh_btn.texts == [] and len(o.root.later) == 1, str(o.refresh_btn.texts))
+    o = FakeOverlay(stale=False)
+    o._poll_t0 = 1000
+    o._poll_check(29, OLD)
+    check('2i 最後まで数字が前のまま：「更新できません」', o.refresh_btn.texts == [B.REFRESH_FAILED_TEXT], str(o.refresh_btn.texts))
+    set_env(running=False)
+    o = FakeOverlay(stale=True)
+    o._after_manual(OLD)
+    check('2j Claude を起こすとき、起こす前の数字の時刻を控える', getattr(o, '_poll_t0', None) == 1000, str(getattr(o, '_poll_t0', None)))
+    # 「閉じている」の控えが残っていても、最後は今を調べる
+    set_env(running=True, cached=False)
+    o = FakeOverlay(stale=True)
+    o._poll_check(29, OLD)
+    check('2k 控えは「閉じている」でも、今は開いている：「Claudeを開いて」と言わない', o.refresh_btn.texts == [B.REFRESH_FAILED_TEXT], str(o.refresh_btn.texts))
+    P.claude_ask_again = real[2]
+    P._CLAUDE_RUNNING_CACHE[0] = time.time()
+    P.claude_ask_again()
+    check('2l 聞き直すとき、「閉じている」の控えも捨てる', P._CLAUDE_RUNNING_CACHE[0] == 0.0, str(P._CLAUDE_RUNNING_CACHE))
 
     # Claude を起こして待つ間（約30秒）に、claude.exe にも聞き直す
     P.claude_ask_again = lambda: asked.append(1)
@@ -157,7 +185,7 @@ try:
     o._poll_claude_refresh(9)
     check('2g ほかの読み取りの最中は待つだけ（聞き直しを先に使わない）', o.reads == [] and len(asked) == 3 and len(o.root.later) == 1, f'{o.reads} asked={asked}')
 finally:
-    P._claude_is_running, P.launch_claude_desktop, P.claude_ask_again = real
+    P._claude_is_running, P.launch_claude_desktop, P.claude_ask_again, P._claude_is_running_now = real
 
 # ---- 字の幅（窓は出さない。字体を測るだけ）
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'badge.py'), encoding='utf-8').read()

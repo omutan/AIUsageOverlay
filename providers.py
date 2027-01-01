@@ -1008,6 +1008,8 @@ def claude_ask_again():
     inst = _INSTANCES.get('claude_local')
     if inst is not None:
         inst._live_tried = 0.0
+    # 「Claude は閉じている」の控え（60秒）も捨てる。起こしたばかりの Claude を、待ちの間ずっと閉じている扱いにしない
+    _CLAUDE_RUNNING_CACHE[0] = 0.0
 
 
 if __name__ == '__main__':

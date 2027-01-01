@@ -859,6 +859,8 @@ class Overlay:
                 # 開き直しても変わらないので、Claude の窓を前に出さず、更新できなかったことだけ伝える。
                 self._btn_failed()
             elif P.launch_claude_desktop():
+                # 起こす前に出ていた数字の時刻。これより新しい数字が読めたときだけ「更新済み」と言う
+                self._poll_t0 = ((results or {}).get('claude') or {}).get('t') or 0
                 self.refresh_btn.config(text='Claude更新中…')
                 self.root.after(1000, lambda: self._poll_claude_refresh(0))
             else:
@@ -889,15 +891,18 @@ class Overlay:
             # ふだんは使用量ファイルを見るだけ。約10秒おきに claude.exe にも聞き直す
             # （聞き直さないと、起こした Claude が答えられるようになっても「更新できません」で終わる）
             P.claude_ask_again()
-        self.refresh(force=False, done=lambda res: self._poll_check(attempt))
+        self.refresh(force=False, done=lambda res: self._poll_check(attempt, res))
 
-    def _poll_check(self, attempt):
+    def _poll_check(self, attempt, results=None):
         claude = self.rows.get('claude')
-        if not claude or not claude.get('stale'):
+        # Claude が起きただけで「（更新待ち）」の印は外れる（数字は前のまま）。
+        # 起こす前より新しい数字が読めたときだけ「更新済み」と言う
+        newer = (((results or {}).get('claude') or {}).get('t') or 0) > getattr(self, '_poll_t0', 0)
+        if not claude or (newer and not claude.get('stale')):
             self._btn_done()
         elif attempt < 29:
             self.root.after(1000, lambda: self._poll_claude_refresh(attempt + 1))
-        elif P._claude_is_running():
+        elif P._claude_is_running_now():    # 控えを使わず、今を調べる（起動に時間がかかった Claude を「閉じている」と言わない）
             self._btn_failed()          # Claude は開いたが、数字は新しくならなかった
         else:
             self.refresh_btn.config(text='Claudeを開いて')

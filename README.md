@@ -73,10 +73,13 @@ times read from the same popup are shown by the 🕐 icon.
   time, the button says 「更新できません」 (could not refresh) instead of
   「✓ 更新済み」, and Claude's window is left alone. Only when the numbers are
   already old (「（更新待ち）」) and the app is closed does it launch Claude
-  Desktop and wait about 30 seconds for fresh numbers, asking again about
-  every 10 seconds.
+  Desktop and wait about 30 seconds (up to about a minute and a half when
+  Claude is slow to answer) for fresh numbers, asking again about every
+  10 seconds. 「✓ 更新済み」 appears only when numbers newer than before were
+  read; Claude merely starting up is not enough.
 - **「（更新待ち）」 after Claude's name**: the numbers shown are old — Claude's
-  usage could not be re-read for about 16 minutes (numbers that came from
+  usage could not be re-read for about 16 minutes, or for about 3 minutes
+  while the Claude app is closed (numbers that came from
   Claude's usage file count the same way, even while the app is open). They
   are the last values that could be read; a window whose reset time has passed
   is shown as unused (the Fable weekly bar too, when its reset time is known).
@@ -185,9 +188,11 @@ Claude の行には3本目のバー **Fable 週間残り** があります。こ
 - **↻ 更新**: その場で読み直します。Claude の数字をこの回に読み直せなかったときは、
   「✓ 更新済み」ではなく「更新できません」と出ます（Claude の窓は前に出しません）。
   数字がもう古く（「（更新待ち）」）、アプリも閉じているときだけ、Claude デスクトップを
-  起動して、新しい数字が読めるまで約30秒待ちます（その間、約10秒おきに聞き直します）。
+  起動して、新しい数字が読めるまで約30秒待ちます（その間、約10秒おきに聞き直します。
+  Claude の返事が遅いときは、1分半ほどかかります）。「✓ 更新済み」と出るのは、前より
+  新しい数字が読めたときだけです（Claude が起動しただけでは出ません）。
 - **名前のうしろの「（更新待ち）」**: 出ている数字が古い印です。Claude の使用量を
-  約16分読み直せていないときに付きます（2027-01-01 から。それまでは、読み直せなくても
+  約16分（Claude アプリが閉じているときは約3分）読み直せていないときに付きます（2027-01-01 から。それまでは、読み直せなくても
   印なしで前の数字を出し続けていました）。使用量ファイルから読んだ数字も同じ扱いで、
   Claude アプリが開いていても付きます。数字は最後に読めた値で、リセットの時刻を
   過ぎた枠は「使っていない」に戻して出します（Fable の週間枠も、リセットの時刻が
@@ -235,7 +240,7 @@ Gemini など他の AI は今後対応予定です（手動入力／自動検出
   1度も出ていませんでした。失敗を捨てていたので気づけなかったため、記録を残すようにしました）。
 - 設定：`badge_config.json` の `"work_meter": false` で行を消す、`"work_notify": false` で知らせを止める、`"work_meter_file"` で読む場所を変える、`"work_interval_ms"`（既定5000）で読む間隔。
 - 計算は `workmeter.py`（tkinter なし）。机上テストは `python test_workmeter.py`（48項目。通知は出しません）。`python workmeter.py` で今の表示、`python workmeter.py toast` で試しの通知（音なしで1つ出ます。出せなければ `toast failed: …` と出て、終了コードが 1 になります）。
-- ほかの机上テスト：`python test_providers.py`（43項目。読み直せないまま古くなった Claude の数字）、`python test_badge.py`（23項目。↻ を押したときの動きと、字・名前の幅。小窓は出しません）、`python test_askline.py`（聞く線）。
+- ほかの机上テスト：`python test_providers.py`（43項目。読み直せないまま古くなった Claude の数字）、`python test_badge.py`（28項目。↻ を押したときの動きと、字・名前の幅。小窓は出しません）、`python test_askline.py`（聞く線）。
 
 ### ライセンス
 MIT License（`LICENSE` 参照）
