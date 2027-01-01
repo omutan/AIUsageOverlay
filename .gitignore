@@ -7,4 +7,6 @@ dist/
 
 # 作業メーターの知らせの控え（PCごと）
 work_notified.json
+# 通知を出せなかったときの記録（PCごと）
+toast_error.log
 badge_config.json.*

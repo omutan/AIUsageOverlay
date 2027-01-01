@@ -9,10 +9,11 @@ claude.exe に get_usage（使用量だけを聞く問い合わせ）をする�
 
 返り値の契約（常に全キーを揃える）:
   ok, five, week, plan, reset_five, reset_week, note, t, stale, url
-  さらに Claude では fable_week, fable_t, reset_five_text, reset_week_text,
+  さらに Claude では fable_week, fable_t, reset_fable, reset_five_text, reset_week_text,
   reset_fable_text（UIAで読めたときだけ値が入る）。
   five/week/fable_week = 使用率%(0-100)。取れない枠は None。
   残り%への変換は表示側で行う。
+  Claude を force=True（↻）で読んだときだけ、refreshed（この回に今の数字を読めたか）も入る。
 """
 import os, glob, json, re, time, subprocess, threading, queue
 from datetime import datetime
@@ -24,6 +25,9 @@ CLAUDE_APP_ID = r'shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude'
 CLAUDE_STALE_SECONDS = 180
 CLAUDE_LIVE_INTERVAL = 300    # 定期更新で claude.exe に get_usage を聞く間隔（秒）
 CLAUDE_LIVE_TIMEOUT = 15      # 問い合わせ1回の待ち上限（秒）
+CLAUDE_LIVE_RETRY = 60        # 読めなかった次の回は、この秒数で聞き直す（スリープ明けなどで「更新待ち」が長引かないように）
+CLAUDE_LIVE_RETRIES = 2       # 早い聞き直しは続けて何回までか（それでも読めなければ、ふだんの間隔に戻す）
+CLAUDE_LIVE_MAX_AGE = 960     # 読めた値を「今の値」として出す上限（秒）。ふだんの間隔で3回ぶん読めなければ「更新待ち」にする
 CODEX_TAIL_BYTES = 512 * 1024
 CODEX_MAX_FILES = 20
 CODEX_LIVE_INTERVAL = 300     # 定期更新で codex app-server に問い合わせる間隔（秒）
@@ -35,7 +39,7 @@ UIA_AUTO_INTERVAL = 300       # 定期更新でUIAを試す間隔（秒）
 CLAUDE_RUNNING_TTL = 60       # Claude起動確認（プロセス列挙）のキャッシュ（秒）
 CONTRACT_KEYS = ('ok', 'five', 'week', 'plan', 'reset_five', 'reset_week',
                  'note', 't', 'stale', 'url',
-                 'fable_week', 'fable_t',
+                 'fable_week', 'fable_t', 'reset_fable',
                  'reset_five_text', 'reset_week_text', 'reset_fable_text')
 
 
@@ -44,7 +48,7 @@ def _result(**kw):
     base = {'ok': False, 'five': None, 'week': None, 'plan': None,
             'reset_five': None, 'reset_week': None, 'note': '',
             't': 0, 'stale': False, 'url': None,
-            'fable_week': None, 'fable_t': None,
+            'fable_week': None, 'fable_t': None, 'reset_fable': None,
             'reset_five_text': None, 'reset_week_text': None,
             'reset_fable_text': None}
     base.update(kw)
@@ -421,7 +425,42 @@ def _claude_live_result(usage, epoch, now=None):
                    reset_five=values[1], reset_week=values[3],
                    fable_week=values[4],
                    fable_t=(stamp if values[4] is not None else None),
+                   reset_fable=values[5],
                    note=('⚠上限' if reached else ''), t=stamp)
+
+
+def _claude_live_aged(result, now=None, live=None):
+    """出す値が古くなったときの手当て（読み直しが続けて失敗しているとき）。値の出どころ（get_usage・使用量ファイル・
+    画面）によらず使う。
+    2027-01-01 まで：読み直しに失敗し続けても、最後に読めた値を印なしで出し続け、リセットの時刻を過ぎても
+    残り%が戻らなかった。
+    ・リセットの時刻を過ぎた枠は使用 0% に戻す（_claude_live_result・_codex_result と同じ決まり）。
+      時刻は result の分、無ければ live（最後に get_usage で読めた結果）の分を使う。
+      値がそのリセットより後に読めた物なら戻さない（リセットの後の新しい数字なので）
+    ・読めてから CLAUDE_LIVE_MAX_AGE 秒を超えたら stale にする（小窓は名前に「（更新待ち）」を付ける）"""
+    now = time.time() if now is None else now
+    result = dict(result)
+    zeroed = False
+    for used_key, reset_key, stamp_key in (('five', 'reset_five', 't'),
+                                           ('week', 'reset_week', 't'),
+                                           ('fable_week', 'reset_fable', 'fable_t')):
+        if result.get(used_key) is None:
+            continue
+        reset = result.get(reset_key)
+        if not isinstance(reset, (int, float)) and live:
+            reset = live.get(reset_key)
+        read_at = (result.get(stamp_key) or 0) / 1000.0
+        if isinstance(reset, (int, float)) and read_at < reset <= now:
+            result[used_key], result[reset_key] = 0, None
+            zeroed = True
+    # ⚠上限 は、枠を戻した結果どの枠も上限でなくなったときだけ外す（使用量ファイルの ⚠上限 は枠の%と別に付くことがある）
+    if zeroed and result.get('note') == '⚠上限' and not any(
+            isinstance(result.get(key), (int, float)) and result[key] >= 100
+            for key in ('five', 'week', 'fable_week')):
+        result['note'] = ''
+    if now - (result.get('t') or 0) / 1000.0 > CLAUDE_LIVE_MAX_AGE:
+        result['stale'] = True
+    return result
 
 
 def _claude_live_usage():
@@ -516,6 +555,7 @@ class ClaudeProvider(Provider):
         self._uia_tried = 0.0        # 最後にUIAを試した時刻（成否によらず記録）
         self.live = None             # get_usage で読めた結果（契約の形）
         self._live_tried = 0.0       # 最後に get_usage を試した時刻
+        self._live_fails = 0         # get_usage に続けて失敗した回数（読めたら 0 に戻す）
 
     # リセット文字列ごとの保持時間
     RESET_MAX_AGE = {'reset_five_text': RESET_FIVE_MAX_AGE,
@@ -613,6 +653,10 @@ class ClaudeProvider(Provider):
                 base = value
         self._prune(paths)
 
+        now = time.time()
+        # この回に「今の数字」を読めたか。↻ のボタンが「更新済み」と言ってよいかは、これで決める
+        # （使用量ファイルは、書かれてから CLAUDE_STALE_SECONDS 秒以内なら今の数字とみなす）。
+        got = bool(base and (now - (base.get('t') or 0) / 1000.0) <= CLAUDE_STALE_SECONDS)
         if base is None:
             if self.last_good:
                 base = dict(self.last_good)
@@ -620,7 +664,6 @@ class ClaudeProvider(Provider):
                 base = _result(note='Claudeを開いて更新', url=CLAUDE_USAGE_URL,
                                stale=True)
         base = _claude_freshness(base)
-        now = time.time()
         # UIA走査は重いので、手動更新（↻）か、前回から UIA_AUTO_INTERVAL 秒
         # 経ったときだけ試す。ポップアップが閉じていれば何も取れずに終わる。
         if force or (now - self._uia_tried) >= UIA_AUTO_INTERVAL:
@@ -629,14 +672,23 @@ class ClaudeProvider(Provider):
             if ui:
                 base = _merge_claude_ui(base, ui)
                 self._store_ui(ui)
+                got = got or ui.get('five') is not None or ui.get('week') is not None
         base = self._merge_ui_cache(base)
         # ファイルは1日に数回しか書かれないので、↻ か前回から
         # CLAUDE_LIVE_INTERVAL 秒経ったときに claude.exe へ get_usage を聞く。
-        if force or (now - self._live_tried) >= CLAUDE_LIVE_INTERVAL:
+        # 読めなかった次の CLAUDE_LIVE_RETRIES 回だけは、CLAUDE_LIVE_RETRY 秒で聞き直す
+        # （スリープ明けの1回目はネットワークがまだで失敗しやすい。5分待つと、その間「更新待ち」が出続ける）。
+        wait = (CLAUDE_LIVE_RETRY if 0 < self._live_fails <= CLAUDE_LIVE_RETRIES
+                else CLAUDE_LIVE_INTERVAL)
+        if force or (now - self._live_tried) >= wait:
             self._live_tried = now
             live = _claude_live_result(_claude_live_usage(), now)
             if live:
                 self.live = live
+                self._live_fails = 0
+                got = True
+            else:
+                self._live_fails += 1
         if self.live and self.live['t'] >= (base.get('t') or 0):
             old = base
             base = dict(self.live)
@@ -646,10 +698,16 @@ class ClaudeProvider(Provider):
             if base.get('fable_week') is None:  # Fable の行が無ければ UIA の分
                 base['fable_week'] = old.get('fable_week')
                 base['fable_t'] = old.get('fable_t')
+        # 読み直しに失敗している間は前の値を出すが、古くなったら「更新待ち」にし、リセットを過ぎた枠は戻す。
+        # get_usage の値だけでなく、使用量ファイル・画面から読んだ値にも同じ決まりを使う
+        # （Claude アプリが開いているだけで、何時間も前のファイルの値を印なしで出し続けないように）。
+        base = _claude_live_aged(base, now, self.live)
         # 仕様変更: 名前クリックで使用量ページを開けるよう、ok のときも url を入れる。
         base['url'] = CLAUDE_USAGE_URL
         if base.get('ok'):
             self.last_good = dict(base)
+        if force:
+            base['refreshed'] = got     # last_good には入れない（その回だけの答え）
         return base
 
 
@@ -942,6 +1000,14 @@ def get_provider(ptype, cfg=None):
 
 def read_provider(ptype, cfg=None, force=False):
     return get_provider(ptype, cfg).read(force=force)
+
+
+def claude_ask_again():
+    """次の read で、間隔を待たずに claude.exe へ get_usage を聞き直させる（画面読み・ほかの AI は急がせない）。
+    ↻ で Claude を起こして待っている間に使う。待ちの間に1度も聞き直さないと、読めるようになっても気づけない"""
+    inst = _INSTANCES.get('claude_local')
+    if inst is not None:
+        inst._live_tried = 0.0
 
 
 if __name__ == '__main__':

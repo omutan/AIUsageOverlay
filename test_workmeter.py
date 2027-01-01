@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """workmeter.py の机上テスト（tkinter なし・通知は出さない）。python test_workmeter.py"""
+import base64
 import json
 import os
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -128,10 +130,79 @@ ttl, body = WM.notification_text('overrun', late)
 check('3e 超えたときの文', ttl == '目安を大きく超えています' and body == 'シロ・P023 作業メーター　40分経過（目安15〜25分）', body)
 x = WM.toast_xml('a<b', 'c&d')
 check('3f 通知は音なし（audio silent）・XML を壊す字は逃がす', '<audio silent="true"/>' in x and 'a&lt;b' in x and 'c&amp;d' in x, x)
+x_bad = WM.toast_xml('作業\x07が\x00終わり\ud83dました', 'a\x1bb\tc\nd😀')
+try:
+    bad_texts = [t.text for t in ET.fromstring(x_bad).iter('text')]
+except Exception as e:
+    bad_texts = [repr(e)]
+check('3f XML に書けない字（制御文字・こわれた絵文字の片割れ）は落とす（タブ・改行・絵文字は残す）',
+      bad_texts == ['作業が終わりました', 'ab\tc\nd😀'], repr(bad_texts))
 np = os.path.join(tmp, 'notified.json')
 WM.save_notified(np, {'t1': {'finish', 'overrun'}, 't2': {'overrun'}})
 check('3g 知らせの控えを書いて読める', WM.load_notified(np) == {'t1': {'finish', 'overrun'}, 't2': {'overrun'}}, str(WM.load_notified(np)))
 check('3g 無い控えは空', WM.load_notified(os.path.join(tmp, 'x.json')) == {}, '')
+
+# ---- 通知を出す命令（2027-01-01：中身が PowerShell に届かず、通知が1度も出ていなかった）
+# ここでは通知を出さない。dry=True は、PowerShell に届いた XML を返すだけ。
+cmd, env = WM.toast_command(x, dry=True)
+check('3h 通知の中身は環境変数で渡す（命令の並びに XML を置かない）',
+      all(x not in part for part in cmd) and env.get('AIUO_TOAST_XML') == x and env.get('AIUO_TOAST_APP') == WM.APP_ID
+      and env.get('AIUO_TOAST_DRY') == '1' and cmd[-2:] == ['-Command', WM._TOAST_PS], str(cmd[:6]))
+cmd2, env2 = WM.toast_command(x)
+check('3h 本番の命令にはテスト用の印を付けない', 'AIUO_TOAST_DRY' not in env2 and cmd2 == cmd, str(sorted(k for k in env2 if k.startswith('AIUO'))))
+check('3h スクリプトは後ろの引数（$args）に頼らない', '$args' not in WM._TOAST_PS and '$env:AIUO_TOAST_XML' in WM._TOAST_PS, '')
+check('3h スクリプトに二重引用符・バックスラッシュ・日本語を書かない（命令の並びの引用符と食い違わない）',
+      '"' not in WM._TOAST_PS and '\\' not in WM._TOAST_PS and WM._TOAST_PS.isascii(), '')
+check('3h 暗号化した形（-EncodedCommand）は使わない（ウイルス対策ソフトに怪しまれやすい）',
+      not any('encodedcommand' in part.lower() or part.lower() in ('-enc', '-e', '-ec') for part in cmd), str(cmd[:6]))
+hard_title = '作業が終わりました'
+hard_body = 'シロ・P023 作業メーター　39分（目安15〜25分）; $(Get-Date) `x` "二重" \'一重\' & <b> %TEMP% | ^'
+if os.name == 'nt':
+    sent, out = WM.send_toast(WM.toast_xml(hard_title, hard_body), dry=True, timeout=60)
+    texts = []
+    if sent:
+        try:
+            got = ET.fromstring(base64.b64decode(out).decode('utf-8'))
+            texts = [t.text for t in got.iter('text')]
+            silent = [a.get('silent') for a in got.iter('audio')]
+        except Exception as e:      # 読めない答えは NG にする
+            texts, silent = [repr(e)], []
+    check('3i PowerShell に XML がそのまま届く（日本語・記号入りの題名でも。通知は出さない）',
+          sent and texts == [hard_title, hard_body] and silent == ['true'], out[:300] if not sent else str(texts))
+    sent, out = WM.send_toast('<toast><visual>', dry=True, timeout=60)
+    check('3j こわれた XML は「出せなかった」と分かる（成功と言わない）', sent is False and '終了コード' in out, out[:200])
+    sent, out = WM.send_toast(WM.toast_xml('鳴らない\x07題', '本文\x00'), dry=True, timeout=60)
+    check('3j 制御文字が混ざった題でも、落として渡すので出せる（通知は出さない）', sent is True, out[:200])
+    sent, out = WM.send_toast(WM.toast_xml(hard_title, hard_body), dry=True, timeout=0.001)
+    check('3j 時間切れの記録は短い（命令の全文を入れない）', sent is False and out == '時間切れ（0.001秒）', out[:200])
+else:
+    print('SKIP 3i/3j Windows でだけ確かめる')
+lp = os.path.join(tmp, 'toast_error.log')
+real_send = WM.send_toast
+try:
+    WM.send_toast = lambda xml, dry=False, timeout=0: (False, 'powershell の終了コード 1: 失敗\nの文')
+    r1 = WM.toast('作業が終わりました', 'シロ・テスト', wait=True, log=lp)
+    WM.send_toast = lambda xml, dry=False, timeout=0: (True, '')
+    r2 = WM.toast('作業が終わりました', 'シロ・テスト', wait=True, log=lp)
+finally:
+    WM.send_toast = real_send
+lines = open(lp, encoding='utf-8').read().splitlines()
+check('3k 出せなかったときだけ、記録に1行残す（改行は1行にまとめる）',
+      r1 is False and r2 is True and len(lines) == 1 and lines[0].endswith('作業が終わりました\tpowershell の終了コード 1: 失敗 の文'), str(lines))
+with open(lp, 'w', encoding='utf-8') as fh:
+    fh.write('古い行\n' * (WM.TOAST_LOG_MAX // 10))
+WM.log_toast_failure(lp, '題', '新しい失敗')
+size = os.path.getsize(lp)
+tail = open(lp, encoding='utf-8').read().splitlines()
+check('3l 記録は増え続けない（大きくなったら新しい半分だけ残す）',
+      size < WM.TOAST_LOG_MAX and tail[0] == '古い行' and tail[-1].endswith('題\t新しい失敗'), f'{size} {tail[:1]} {tail[-1:]}')
+try:
+    WM.log_toast_failure(None, '題', '場所が無ければ何もしない')
+    WM.log_toast_failure(os.path.join(tmp, 'none', 'x.log'), '題', '書けなくても例外にしない')
+    raised = ''
+except Exception as e:
+    raised = repr(e)
+check('3m 記録の場所が無い・書けないときも止まらない', raised == '' and not os.path.exists(os.path.join(tmp, 'none')), raised)
 
 print()
 print('RESULT:', 'ALL OK' if not fails else f'{len(fails)} failed: {fails}')

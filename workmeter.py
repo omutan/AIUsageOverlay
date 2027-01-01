@@ -25,6 +25,7 @@ tkinter には触らない（机上テストできる）。
 """
 import json
 import os
+import re
 import subprocess
 import threading
 from datetime import datetime, timedelta
@@ -273,19 +274,40 @@ def notification_text(kind, it):
     return '目安を大きく超えています', f"{ai}{it['name']}　{fmt_min(it['elapsed'])}経過{est}"
 
 
+# 通知の中身（XML）と出し主（APP_ID）は環境変数で渡す。
+# 2027-01-01 まで「powershell -Command スクリプト XML APP_ID」と並べて渡していたが、-Command では後ろの引数が
+# $args に入らず、XML が空のまま LoadXml が失敗して、通知が1度も出ていなかった（エラーは捨てていたので気づけなかった）。
+# 環境変数なら、作業の題名に記号があっても命令の続きとして読まれない。
+# スクリプトは今までどおり -Command にそのまま渡す（-EncodedCommand は、ウイルス対策ソフトに怪しまれやすいので使わない）。
+# そのまま渡すので、スクリプトには二重引用符・バックスラッシュ・日本語を書かない（命令の並びの引用符と食い違わないように。
+# test_workmeter.py の 3h が見る）。
+# AIUO_TOAST_DRY=1 は机上テスト用：通知は出さず、PowerShell に届いた XML を Base64 で返すだけ。
 _TOAST_PS = r'''
+$ErrorActionPreference = 'Stop'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml($args[0])
+$xml.LoadXml($env:AIUO_TOAST_XML)
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($args[1]).Show($toast)
+$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:AIUO_TOAST_APP)
+if ($env:AIUO_TOAST_DRY -eq '1') {
+    [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($xml.GetXml())))
+} else {
+    $notifier.Show($toast)
+}
 '''
 APP_ID = r'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+TOAST_TIMEOUT = 20          # 通知1回の待ち上限（秒）
+TOAST_LOG_MAX = 64 * 1024   # 失敗の記録はこの大きさを超えたら新しい半分だけ残す
+
+
+# XML に書けない字（制御文字・こわれた絵文字の片割れ）。残すと LoadXml が失敗して、通知が出ない
+_XML_BAD = re.compile('[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]')
 
 
 def _xml_escape(s):
-    return (str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;'))
+    s = _XML_BAD.sub('', str(s))
+    return (s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;'))
 
 
 def toast_xml(title, body):
@@ -295,22 +317,80 @@ def toast_xml(title, body):
             '</binding></visual><audio silent="true"/></toast>')
 
 
-def toast(title, body, wait=False):
-    """音なしの Windows 通知。PowerShell を使うので別スレッドで出す（小窓を待たせない）"""
+def toast_command(xml, dry=False):
+    """通知を出す PowerShell の命令と環境変数を返す。dry=True は通知を出さずに、届いた XML を返すだけ（机上テスト用）"""
+    env = dict(os.environ)
+    env['AIUO_TOAST_XML'] = xml
+    env['AIUO_TOAST_APP'] = APP_ID
+    env.pop('AIUO_TOAST_DRY', None)
+    if dry:
+        env['AIUO_TOAST_DRY'] = '1'
+    return (['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+             '-Command', _TOAST_PS], env)
+
+
+def _decode(raw):
+    raw = raw or b''
+    for enc in ('utf-8', 'mbcs'):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode('utf-8', 'replace')
+
+
+def send_toast(xml, dry=False, timeout=TOAST_TIMEOUT):
+    """通知を1回出す。返り値は (出せたか, 出力か失敗の文)。失敗しても例外は投げない"""
+    cmd, env = toast_command(xml, dry)
+    try:
+        r = subprocess.run(cmd, env=env, capture_output=True, timeout=timeout,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired:
+        return False, f'時間切れ（{timeout:g}秒）'     # 例外の文は命令の全文を含むので、記録には入れない
+    except Exception as e:
+        return False, f'{type(e).__name__}: {e}'
+    if r.returncode != 0:
+        return False, f'powershell の終了コード {r.returncode}: {_decode(r.stderr).strip()[:600]}'
+    return True, _decode(r.stdout)
+
+
+def log_toast_failure(path, title, detail, now=None):
+    """通知を出せなかったことを1行残す（黙って捨てない）。書けなくても小窓は止めない"""
+    if not path:
+        return
+    try:
+        stamp = (now or datetime.now().astimezone()).strftime('%Y-%m-%d %H:%M:%S')
+        line = f'{stamp}\t{title}\t' + ' '.join(str(detail).split()) + '\n'
+        try:
+            if os.path.getsize(path) > TOAST_LOG_MAX:
+                with open(path, 'rb') as f:
+                    f.seek(-TOAST_LOG_MAX // 2, os.SEEK_END)
+                    tail = f.read()
+                cut = tail.find(b'\n')
+                with open(path, 'wb') as f:
+                    f.write(tail[cut + 1:] if cut >= 0 else b'')
+        except OSError:
+            pass
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def toast(title, body, wait=False, log=None):
+    """音なしの Windows 通知。PowerShell を使うので別スレッドで出す（小窓を待たせない）。
+    出せなかったら log（ファイルの場所）に1行残す。wait=True のときは出せたかを返す"""
     xml = toast_xml(title, body)
 
     def run():
-        try:
-            subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
-                            '-Command', _TOAST_PS, xml, APP_ID],
-                           capture_output=True, timeout=20,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        except Exception:
-            pass
+        ok, detail = send_toast(xml)
+        if not ok:
+            log_toast_failure(log, title, detail)
+        return ok
     if wait:
-        run()
-    else:
-        threading.Thread(target=run, daemon=True).start()
+        return run()
+    threading.Thread(target=run, daemon=True).start()
+    return None
 
 
 # ---------------------------------------------------------------- 知らせの控え（小窓を立て直しても同じ知らせを繰り返さない）
@@ -335,8 +415,9 @@ def save_notified(path, notified, keep=200):
 if __name__ == '__main__':
     import sys
     if len(sys.argv) > 1 and sys.argv[1] == 'toast':
-        toast('作業メーターの試し', 'この知らせは音なしで出ます', wait=True)
-        print('toast sent')
+        sent, detail = send_toast(toast_xml('作業メーターの試し', 'この知らせは音なしで出ます'))
+        print('toast sent' if sent else f'toast failed: {detail}')
+        sys.exit(0 if sent else 1)
     else:
         hist = load_history()
         for i in current():

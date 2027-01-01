@@ -22,6 +22,10 @@ else:
 CFG = os.path.join(BASE, 'badge_config.json')
 CFG_EXAMPLE = os.path.join(BASE, 'badge_config.example.json')
 KEY = '#ff00fe'  # 透明色キー（角丸のため）
+# ↻ を押しても読み直せなかったときにボタンへ出す字。今ある一番長い字（「Claudeを開いて」）より
+# 幅を広くしないこと（広いと左の名前欄を押す。test_badge.py が4つのテーマの字体で測る）
+REFRESH_FAILED_TEXT = '更新できません'
+REFRESH_TEXTS = ('↻ 更新', '↻ 更新中…', 'Claude更新中…', 'Claudeを開いて', '✓ 更新済み')
 
 DEFAULT_CFG = {
     "x": None, "y": None,
@@ -456,7 +460,9 @@ class Overlay:
             try:
                 due = WM.due_notifications(items, self._work_notified, self._work_since)
                 for kind, it in due:
-                    WM.toast(*WM.notification_text(kind, it))
+                    # 出せなかったときは toast_error.log に1行残る（黙って捨てない）
+                    WM.toast(*WM.notification_text(kind, it),
+                             log=os.path.join(BASE, 'toast_error.log'))
                 if due:
                     WM.save_notified(self._work_notified_path, self._work_notified)
             except Exception:
@@ -736,6 +742,7 @@ class Overlay:
         wash = T.get('row_wash')
         neutral = T.get('bar_neutral')
         newest = 0
+        renamed = False
         names = {p['id']: p.get('name', '') for p in self.cfg['providers']}
         for pid, r in results.items():
             row = self.rows.get(pid)
@@ -765,7 +772,7 @@ class Overlay:
             drawn = row['drawn']
             if not r['ok']:
                 hand = 'hand2' if row['url'] else ''
-                self._set_name(row, name + '（' + r.get('note', '') + '）', hand)
+                renamed |= self._set_name(row, name + '（' + r.get('note', '') + '）', hand)
                 for kk in row['bars']:
                     txt, col = (('開く', pc) if row['url'] else ('—', T['label']))
                     self._set_bar(row, kk, None, txt, col, hand,
@@ -773,7 +780,7 @@ class Overlay:
                 continue
             shown_name = name + ('（更新待ち）' if row['stale'] else '')
             hand = 'hand2' if row['url'] else ''
-            self._set_name(row, shown_name, hand)
+            renamed |= self._set_name(row, shown_name, hand)
             for kk, used in (('v5', r['five']), ('vw', r['week']),
                              ('vf', r.get('fable_week'))):
                 if kk not in row['bars']:
@@ -793,13 +800,23 @@ class Overlay:
         if foot != getattr(self, '_foot_text', None):
             self._foot_text = foot
             self.foot.config(text=foot)
+        if renamed:
+            # 名前に「（更新待ち）」などが付く・外れると字の長さが変わる。窓の幅を取り直さないと、
+            # 長い名前では右の時計の印が窓の外へ出て切れる（2027-01-01）。
+            self.fit()
 
     # 描画は「前回と変わったところだけ」。毎回描くとCPUを無駄に使う。
     def _set_name(self, row, text, cursor):
+        """名前の字が変わったら True を返す（呼ぶ側が窓の幅を取り直す）"""
         if row['drawn'].get('nm') == (text, cursor):
-            return
+            return False
         row['drawn']['nm'] = (text, cursor)
+        try:
+            before = row['nm'].cget('text')
+        except Exception:
+            before = None
         row['nm'].config(text=text, cursor=cursor)
+        return before != text
 
     def _set_bar(self, row, kk, remaining, text, color, cursor,
                  barw, barh, fill, track, glow):
@@ -837,11 +854,20 @@ class Overlay:
     def _after_manual(self, results):
         claude = self.rows.get('claude')
         if claude and claude.get('stale'):
-            if P.launch_claude_desktop():
+            if P._claude_is_running():
+                # Claude は開いているのに読み直せなかった（2027-01-01 から、読めないまま古くなった数字も「更新待ち」になる）。
+                # 開き直しても変わらないので、Claude の窓を前に出さず、更新できなかったことだけ伝える。
+                self._btn_failed()
+            elif P.launch_claude_desktop():
                 self.refresh_btn.config(text='Claude更新中…')
                 self.root.after(1000, lambda: self._poll_claude_refresh(0))
             else:
                 self.refresh_btn.config(text='Claudeを開いて')
+            return
+        r = (results or {}).get('claude') or {}
+        if claude and (r.get('refreshed') is False or r.get('ok') is False):
+            # 出ている数字はまだ古くない（印は付かない）が、この回の読み直しはできなかった。「更新済み」とは言わない
+            self._btn_failed()
             return
         self._btn_done()
 
@@ -849,11 +875,20 @@ class Overlay:
         self.refresh_btn.config(text='✓ 更新済み')
         self.root.after(1400, lambda: self.refresh_btn.config(text='↻ 更新'))
 
+    def _btn_failed(self):
+        """更新済みと言わない（数字は前のまま。古くなっていれば、行の名前に「（更新待ち）」が付いている）"""
+        self.refresh_btn.config(text=REFRESH_FAILED_TEXT)
+        self.root.after(2400, lambda: self.refresh_btn.config(text='↻ 更新'))
+
     def _poll_claude_refresh(self, attempt):
-        """Claude起動後、公式ファイルが新しくなるまで短時間だけ待つ。"""
+        """Claude起動後、数字が新しくなるまで短時間だけ待つ。"""
         if self._busy:
             self.root.after(1000, lambda: self._poll_claude_refresh(attempt))
             return
+        if attempt % 10 == 9:
+            # ふだんは使用量ファイルを見るだけ。約10秒おきに claude.exe にも聞き直す
+            # （聞き直さないと、起こした Claude が答えられるようになっても「更新できません」で終わる）
+            P.claude_ask_again()
         self.refresh(force=False, done=lambda res: self._poll_check(attempt))
 
     def _poll_check(self, attempt):
@@ -862,6 +897,8 @@ class Overlay:
             self._btn_done()
         elif attempt < 29:
             self.root.after(1000, lambda: self._poll_claude_refresh(attempt + 1))
+        elif P._claude_is_running():
+            self._btn_failed()          # Claude は開いたが、数字は新しくならなかった
         else:
             self.refresh_btn.config(text='Claudeを開いて')
 

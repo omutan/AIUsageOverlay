@@ -69,8 +69,20 @@ times read from the same popup are shown by the 🕐 icon.
 - **⚙ Settings → Theme**: Simple / Pastel / Pop / Neon (applies instantly).
 - **⚙ Settings**: enable/disable AIs, rename them, per‑AI color, display mode,
   color‑by‑remaining‑%, opacity, size, refresh interval.
-- **↻ Refresh**: re-read now. If Claude's file is stale and the app is closed,
-  launches Claude Desktop and waits for the file to update.
+- **↻ Refresh**: re-read now. If Claude's numbers could not be re-read this
+  time, the button says 「更新できません」 (could not refresh) instead of
+  「✓ 更新済み」, and Claude's window is left alone. Only when the numbers are
+  already old (「（更新待ち）」) and the app is closed does it launch Claude
+  Desktop and wait about 30 seconds for fresh numbers, asking again about
+  every 10 seconds.
+- **「（更新待ち）」 after Claude's name**: the numbers shown are old — Claude's
+  usage could not be re-read for about 16 minutes (numbers that came from
+  Claude's usage file count the same way, even while the app is open). They
+  are the last values that could be read; a window whose reset time has passed
+  is shown as unused (the Fable weekly bar too, when its reset time is known).
+  After a failed read the next two tries come after 1 minute instead of 5, so
+  the mark clears quickly after the PC wakes from sleep. The window gets wider
+  while the mark is shown if the name would not fit otherwise.
 - **Click a provider name**: opens its usage page (Claude only for now).
 - **🕐 next to a name**: shows the reset times — the ones read from Claude's
   usage popup when available, otherwise the time until each window resets.
@@ -170,8 +182,18 @@ Claude の行には3本目のバー **Fable 週間残り** があります。こ
 - **⚙ 設定 → テーマ**: シンプル / パステル / ポップ / ネオン（即時反映）
 - **⚙ 設定**: AIのON/OFF・名前変更・AI別カラー・表示モード・残り%で色分け・
   不透明度・サイズ・更新間隔
-- **↻ 更新**: その場で読み直します。Claudeのファイルが古く、アプリも閉じている
-  ときは Claude デスクトップを起動して、ファイルが新しくなるまで待ちます。
+- **↻ 更新**: その場で読み直します。Claude の数字をこの回に読み直せなかったときは、
+  「✓ 更新済み」ではなく「更新できません」と出ます（Claude の窓は前に出しません）。
+  数字がもう古く（「（更新待ち）」）、アプリも閉じているときだけ、Claude デスクトップを
+  起動して、新しい数字が読めるまで約30秒待ちます（その間、約10秒おきに聞き直します）。
+- **名前のうしろの「（更新待ち）」**: 出ている数字が古い印です。Claude の使用量を
+  約16分読み直せていないときに付きます（2027-01-01 から。それまでは、読み直せなくても
+  印なしで前の数字を出し続けていました）。使用量ファイルから読んだ数字も同じ扱いで、
+  Claude アプリが開いていても付きます。数字は最後に読めた値で、リセットの時刻を
+  過ぎた枠は「使っていない」に戻して出します（Fable の週間枠も、リセットの時刻が
+  分かっているときは戻します）。読み直しに失敗した次の2回は、5分ではなく1分後に
+  聞き直すので、PC のスリープ明けでも印はすぐ外れます。印が付いて名前が入りきらない
+  ときは、その間だけ小窓の幅が広がります。
 - **AI名をクリック**: そのAIの使用量ページを開きます（今のところClaudeのみ）
 - **🕐（名前の右）**: リセット時刻を表示します（Claude の使用量ポップアップから
   読めたときはその時刻、読めないときは各枠の回復までの時間）。
@@ -209,8 +231,11 @@ Gemini など他の AI は今後対応予定です（手動入力／自動検出
   同じプロジェクトの直近5件（3件以上）を優先、無ければ全体の直近10件（3件以上）。3件に届かないうちは補正しません。比は 0.5〜3.0 に収めます。
 - 知らせ：終わったとき1回と、目安の上限 × 1.5 を超えたとき1回、音なしの Windows 通知（`<audio silent="true"/>`）。作業ごとに1回だけで、
   控えは `work_notified.json`（小窓を立て直しても繰り返さない）。小窓を起こす前に終わっていた作業は知らせません。
+  通知を出せなかったときは、同じフォルダの `toast_error.log` に1行残ります（2027-01-01 まで、通知の中身が PowerShell に届かず、
+  1度も出ていませんでした。失敗を捨てていたので気づけなかったため、記録を残すようにしました）。
 - 設定：`badge_config.json` の `"work_meter": false` で行を消す、`"work_notify": false` で知らせを止める、`"work_meter_file"` で読む場所を変える、`"work_interval_ms"`（既定5000）で読む間隔。
-- 計算は `workmeter.py`（tkinter なし）。机上テストは `python test_workmeter.py`（35項目）。`python workmeter.py` で今の表示、`python workmeter.py toast` で試しの通知。
+- 計算は `workmeter.py`（tkinter なし）。机上テストは `python test_workmeter.py`（48項目。通知は出しません）。`python workmeter.py` で今の表示、`python workmeter.py toast` で試しの通知（音なしで1つ出ます。出せなければ `toast failed: …` と出て、終了コードが 1 になります）。
+- ほかの机上テスト：`python test_providers.py`（43項目。読み直せないまま古くなった Claude の数字）、`python test_badge.py`（23項目。↻ を押したときの動きと、字・名前の幅。小窓は出しません）、`python test_askline.py`（聞く線）。
 
 ### ライセンス
 MIT License（`LICENSE` 参照）
